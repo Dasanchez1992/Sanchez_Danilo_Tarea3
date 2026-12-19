@@ -1,37 +1,58 @@
-name: Verificar y preparar entrega
+name: Construir, comprobar y publicar imagen
 
-on:
+'on':
   push:
     branches: [main]
+    # Los cambios de documentación o de configuración de entornos no generan una nueva imagen.
+    paths-ignore:
+      - 'README.md'
+      - 'despliegue/**'
+      - '.github/workflows/entornos.yml'
+
   pull_request:
     branches: [main]
+
   workflow_dispatch:
+    inputs:
+      publicar_imagen:
+        description: "Publicar imagen en GHCR"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
 
-# Configuración con la que se ejecutará la aplicación en todo el pipeline.
-# 'true'  -> /salud responde 503 "mantenimiento" y la comprobación de entrega falla.
-# 'false' -> /salud responde 200 "activo" y el pipeline termina en verde.
+# El modo de mantenimiento se mantiene desactivado (Tarea 2).
 env:
   MAINTENANCE_MODE: 'false'
 
 jobs:
-  verificar:
-    name: Validar Bicep, probar y generar artefacto
+
+  validar_iac:
+    name: Validar infraestructura Bicep
     runs-on: ubuntu-latest
     steps:
       - name: Descargar repositorio
         uses: actions/checkout@v6
-
-      - name: Preparar carpeta de evidencias
-        run: mkdir -p build
+        with:
+          persist-credentials: false
 
       - name: Compilar la plantilla Bicep sin desplegar Azure
         uses: azure/cli@v2
         with:
           inlineScript: |
+            mkdir -p build
             az bicep build --file main.bicep --outfile build/main.json
+
+  probar_app:
+    name: Probar aplicación Python
+    runs-on: ubuntu-latest
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Preparar Python
         uses: actions/setup-python@v6
@@ -42,107 +63,185 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          echo "MAINTENANCE_MODE del pipeline: ${MAINTENANCE_MODE}"
+          mkdir -p build
           python -m compileall -q app
           python -m unittest discover -s tests -v 2>&1 | tee build/pruebas.log
 
-      - name: Conservar archivos de diagnóstico
+      - name: Conservar resultados de pruebas
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: evidencia-ci-${{ github.run_number }}
-          path: build/
+          name: evidencia-pruebas
+          path: build/pruebas.log
           if-no-files-found: warn
 
-      - name: Preparar la aplicación comprobada
-        shell: bash
-        run: |
-          mkdir -p paquete
-          cp -r app paquete/
-          find paquete -name '__pycache__' -prune -exec rm -rf {} +
-          echo "Commit comprobado: ${{ github.sha }}" > paquete/registro-pruebas.txt
-
-      - name: Publicar artefacto de la aplicación comprobada
-        uses: actions/upload-artifact@v7
-        with:
-          name: aplicacion-comprobada
-          path: paquete/
-          if-no-files-found: error
-
-  verificar_entrega:
-    name: Ejecutar artefacto y comprobar /salud
-    needs: verificar
+  comprobar_imagen:
+    name: Construir y comprobar imagen Docker
+    needs: [validar_iac, probar_app]
     runs-on: ubuntu-latest
     steps:
-      # Sin checkout: se usa exclusivamente el artefacto generado en el job anterior.
-      - name: Recuperar artefacto de la aplicación comprobada
-        uses: actions/download-artifact@v8
+      - name: Descargar repositorio
+        uses: actions/checkout@v6
         with:
-          name: aplicacion-comprobada
-          path: paquete
+          persist-credentials: false
 
-      - name: Preparar Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
-
-      - name: Iniciar la aplicación desde el artefacto
+      - name: Leer versión y límite predeterminado
+        id: app
         shell: bash
-        working-directory: paquete
         run: |
-          ls -R .
-          PORT=8080 nohup python -u -m app.main > servidor.log 2>&1 &
-          echo $! > servidor.pid
+          VERSION=$(python3 -c "from app.main import APP_VERSION; print(APP_VERSION)")
+          LIMITE=$(python3 -c "from app.main import LIMITE_PEDIDOS_PREDETERMINADO; print(LIMITE_PEDIDOS_PREDETERMINADO)")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "limite=$LIMITE" >> "$GITHUB_OUTPUT"
+          echo "Versión $VERSION, límite predeterminado $LIMITE"
 
-      - name: Verificar que /salud devuelva HTTP 200 y estado activo
+      - name: Construir imagen
         shell: bash
-        working-directory: paquete
         run: |
-          for intento in $(seq 1 15); do
-            codigo=$(curl -s -o respuesta.json -w '%{http_code}' http://localhost:8080/salud || true)
-            [ "$codigo" != "000" ] && break
-            sleep 1
+          docker build \
+            --platform linux/amd64 \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=${{ steps.app.outputs.version }}" \
+            -t portal-pedidos:ci .
+
+      - name: Ejecutar contenedores de comprobación
+        shell: bash
+        run: |
+          # Misma imagen, dos configuraciones: valor predeterminado y valor configurado.
+          docker run -d --name portal-ci-pred -p 127.0.0.1:8080:8080 \
+            -e APP_ENV=test -e MAINTENANCE_MODE="$MAINTENANCE_MODE" portal-pedidos:ci
+          docker run -d --name portal-ci-conf -p 127.0.0.1:8081:8080 \
+            -e APP_ENV=dev -e LIMITE_PEDIDOS=5 -e MAINTENANCE_MODE="$MAINTENANCE_MODE" portal-pedidos:ci
+
+          for puerto in 8080 8081; do
+            for intento in {1..15}; do
+              curl -s --max-time 2 -o /dev/null "http://127.0.0.1:$puerto/salud" && break
+              sleep 1
+            done
           done
-          echo "Código HTTP recibido: ${codigo}"
-          echo "Cuerpo recibido: $(cat respuesta.json 2>/dev/null)"
-          estado=$(python -c "import json; print(json.load(open('respuesta.json')).get('estado', ''))" 2>/dev/null || echo "")
-          if [ "$codigo" != "200" ] || [ "$estado" != "activo" ]; then
-            echo "::error title=Entrega bloqueada::/salud respondió HTTP ${codigo} con estado '${estado}' (se esperaba HTTP 200 y 'activo'). Revise MAINTENANCE_MODE=${MAINTENANCE_MODE}."
-            exit 1
-          fi
-          echo "Comprobación de entrega satisfactoria: HTTP 200, estado activo."
 
-      - name: Mostrar registro del servidor y detenerlo
+      - name: Comprobar /salud
+        shell: bash
+        run: |
+          STATUS=$(curl -sS --max-time 5 -o /tmp/salud.json -w '%{http_code}' http://127.0.0.1:8080/salud)
+          cat /tmp/salud.json; echo
+          test "$STATUS" = "200"
+          jq -e --arg version "${{ steps.app.outputs.version }}" \
+            '.aplicacion == "portal-pedidos" and .estado == "activo"
+             and .entorno == "test" and .version == $version' /tmp/salud.json
+
+      - name: Comprobar /pedidos/limite (predeterminado y configurado)
+        shell: bash
+        run: |
+          STATUS=$(curl -sS --max-time 5 -o /tmp/pred.json -w '%{http_code}' http://127.0.0.1:8080/pedidos/limite)
+          cat /tmp/pred.json; echo
+          test "$STATUS" = "200"
+          jq -e --arg version "${{ steps.app.outputs.version }}" --argjson limite "${{ steps.app.outputs.limite }}" \
+            '.version == $version and .limite_pedidos == $limite and .origen == "predeterminado"' /tmp/pred.json
+
+          STATUS=$(curl -sS --max-time 5 -o /tmp/conf.json -w '%{http_code}' http://127.0.0.1:8081/pedidos/limite)
+          cat /tmp/conf.json; echo
+          test "$STATUS" = "200"
+          jq -e '.limite_pedidos == 5 and .origen == "configurado" and .entorno == "dev"' /tmp/conf.json
+
+      - name: Exportar imagen comprobada
+        shell: bash
+        run: |
+          mkdir -p build/docker
+          docker save portal-pedidos:ci | gzip -1 > build/docker/portal-pedidos.tar.gz
+          docker image inspect portal-pedidos:ci --format '{{.Id}}' > build/docker/image-id.txt
+          git rev-parse HEAD > build/docker/commit.txt
+          echo "${{ steps.app.outputs.version }}" > build/docker/version.txt
+          cd build/docker
+          sha256sum portal-pedidos.tar.gz > SHA256SUMS
+
+      - name: Conservar imagen comprobada
+        uses: actions/upload-artifact@v7
+        with:
+          name: imagen-docker-${{ github.run_attempt }}
+          path: build/docker/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Mostrar logs y limpiar contenedores
         if: always()
         shell: bash
-        working-directory: paquete
         run: |
-          cat servidor.log || true
-          kill "$(cat servidor.pid)" 2>/dev/null || true
+          docker logs portal-ci-pred 2>&1 || true
+          docker logs portal-ci-conf 2>&1 || true
+          docker rm -f portal-ci-pred portal-ci-conf || true
 
-  preparar_entrega:
-    name: Registrar entrega solo con ejecución manual desde main
-    needs: [verificar, verificar_entrega]
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+  publicar_imagen:
+    name: Publicar en GHCR la imagen comprobada
+    needs: comprobar_imagen
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main')
+      ||
+      (github.event_name == 'workflow_dispatch' && inputs.publicar_imagen
+       && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
-      - name: Recuperar artefacto de la aplicación comprobada
+      - name: Descargar imagen comprobada
         uses: actions/download-artifact@v8
         with:
-          name: aplicacion-comprobada
-          path: paquete
+          name: imagen-docker-${{ github.run_attempt }}
+          path: salida/docker
 
-      - name: Registrar entrega sin volver a empaquetar
+      - name: Verificar y recuperar la misma imagen (sin reconstruir)
         shell: bash
         run: |
-          mkdir -p salida
-          echo "Commit validado: ${{ github.sha }}" > salida/registro-entrega.txt
-          echo "Artefacto reutilizado: aplicacion-comprobada (run ${{ github.run_id }})" >> salida/registro-entrega.txt
-          echo "Estado: preparado; no se desplegó en Azure" >> salida/registro-entrega.txt
-          cat salida/registro-entrega.txt
+          cd salida/docker
+          test "$(cat commit.txt)" = "$GITHUB_SHA"
+          sha256sum -c SHA256SUMS
+          docker load -i portal-pedidos.tar.gz
+          IMAGE_ID=$(docker image inspect portal-pedidos:ci --format '{{.Id}}')
+          test "$IMAGE_ID" = "$(cat image-id.txt)"
+          echo "Imagen recuperada con el mismo ID comprobado: $IMAGE_ID"
 
-      - name: Guardar evidencia de entrega
+      - name: Autenticarse en GHCR
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Etiquetar y publicar imagen
+        shell: bash
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          VERSION=$(cat salida/docker/version.txt)
+          TAG="${VERSION}-${GITHUB_SHA:0:12}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          REF="${IMAGE}:${TAG}"
+
+          docker tag portal-pedidos:ci "$REF"
+          docker push "$REF" | tee "$RUNNER_TEMP/push.log"
+
+          DIGEST=$(sed -nE 's/.*digest: (sha256:[a-f0-9]{64}).*/\1/p' "$RUNNER_TEMP/push.log" | tail -1)
+          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+
+          mkdir -p salida/referencia
+          printf '%s\n' "$REF" > salida/referencia/tag.txt
+          printf '%s\n' "${IMAGE}@${DIGEST}" > salida/referencia/digest.txt
+          cp salida/docker/commit.txt salida/docker/image-id.txt salida/docker/version.txt salida/referencia/
+
+          echo "Imagen publicada: $REF"
+          echo "Referencia exacta: ${IMAGE}@${DIGEST}"
+          {
+            echo "### Imagen publicada"
+            echo "- Versión: $VERSION"
+            echo "- Etiqueta: \`$REF\`"
+            echo "- Digest: \`${IMAGE}@${DIGEST}\`"
+            echo "- Image ID comprobado: \`$(cat salida/docker/image-id.txt)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Conservar referencia publicada
         uses: actions/upload-artifact@v7
         with:
-          name: registro-entrega-${{ github.run_number }}
-          path: salida/
+          name: referencia-imagen-${{ github.run_attempt }}
+          path: salida/referencia/
+          if-no-files-found: error
+          retention-days: 7
