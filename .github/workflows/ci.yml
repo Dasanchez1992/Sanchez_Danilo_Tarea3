@@ -1,0 +1,148 @@
+name: Verificar y preparar entrega
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Configuración con la que se ejecutará la aplicación en todo el pipeline.
+# 'true'  -> /salud responde 503 "mantenimiento" y la comprobación de entrega falla.
+# 'false' -> /salud responde 200 "activo" y el pipeline termina en verde.
+env:
+  MAINTENANCE_MODE: 'true'
+
+jobs:
+  verificar:
+    name: Validar Bicep, probar y generar artefacto
+    runs-on: ubuntu-latest
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v6
+
+      - name: Preparar carpeta de evidencias
+        run: mkdir -p build
+
+      - name: Compilar la plantilla Bicep sin desplegar Azure
+        uses: azure/cli@v2
+        with:
+          inlineScript: |
+            az bicep build --file main.bicep --outfile build/main.json
+
+      - name: Preparar Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Comprobar sintaxis y ejecutar pruebas
+        shell: bash
+        run: |
+          set -o pipefail
+          echo "MAINTENANCE_MODE del pipeline: ${MAINTENANCE_MODE}"
+          python -m compileall -q app
+          python -m unittest discover -s tests -v 2>&1 | tee build/pruebas.log
+
+      - name: Conservar archivos de diagnóstico
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: evidencia-ci-${{ github.run_number }}
+          path: build/
+          if-no-files-found: warn
+
+      - name: Preparar la aplicación comprobada
+        shell: bash
+        run: |
+          mkdir -p paquete
+          cp -r app paquete/
+          find paquete -name '__pycache__' -prune -exec rm -rf {} +
+          echo "Commit comprobado: ${{ github.sha }}" > paquete/registro-pruebas.txt
+
+      - name: Publicar artefacto de la aplicación comprobada
+        uses: actions/upload-artifact@v7
+        with:
+          name: aplicacion-comprobada
+          path: paquete/
+          if-no-files-found: error
+
+  verificar_entrega:
+    name: Ejecutar artefacto y comprobar /salud
+    needs: verificar
+    runs-on: ubuntu-latest
+    steps:
+      # Sin checkout: se usa exclusivamente el artefacto generado en el job anterior.
+      - name: Recuperar artefacto de la aplicación comprobada
+        uses: actions/download-artifact@v8
+        with:
+          name: aplicacion-comprobada
+          path: paquete
+
+      - name: Preparar Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Iniciar la aplicación desde el artefacto
+        shell: bash
+        working-directory: paquete
+        run: |
+          ls -R .
+          PORT=8080 nohup python -u -m app.main > servidor.log 2>&1 &
+          echo $! > servidor.pid
+
+      - name: Verificar que /salud devuelva HTTP 200 y estado activo
+        shell: bash
+        working-directory: paquete
+        run: |
+          for intento in $(seq 1 15); do
+            codigo=$(curl -s -o respuesta.json -w '%{http_code}' http://localhost:8080/salud || true)
+            [ "$codigo" != "000" ] && break
+            sleep 1
+          done
+          echo "Código HTTP recibido: ${codigo}"
+          echo "Cuerpo recibido: $(cat respuesta.json 2>/dev/null)"
+          estado=$(python -c "import json; print(json.load(open('respuesta.json')).get('estado', ''))" 2>/dev/null || echo "")
+          if [ "$codigo" != "200" ] || [ "$estado" != "activo" ]; then
+            echo "::error title=Entrega bloqueada::/salud respondió HTTP ${codigo} con estado '${estado}' (se esperaba HTTP 200 y 'activo'). Revise MAINTENANCE_MODE=${MAINTENANCE_MODE}."
+            exit 1
+          fi
+          echo "Comprobación de entrega satisfactoria: HTTP 200, estado activo."
+
+      - name: Mostrar registro del servidor y detenerlo
+        if: always()
+        shell: bash
+        working-directory: paquete
+        run: |
+          cat servidor.log || true
+          kill "$(cat servidor.pid)" 2>/dev/null || true
+
+  preparar_entrega:
+    name: Registrar entrega solo con ejecución manual desde main
+    needs: [verificar, verificar_entrega]
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Recuperar artefacto de la aplicación comprobada
+        uses: actions/download-artifact@v8
+        with:
+          name: aplicacion-comprobada
+          path: paquete
+
+      - name: Registrar entrega sin volver a empaquetar
+        shell: bash
+        run: |
+          mkdir -p salida
+          echo "Commit validado: ${{ github.sha }}" > salida/registro-entrega.txt
+          echo "Artefacto reutilizado: aplicacion-comprobada (run ${{ github.run_id }})" >> salida/registro-entrega.txt
+          echo "Estado: preparado; no se desplegó en Azure" >> salida/registro-entrega.txt
+          cat salida/registro-entrega.txt
+
+      - name: Guardar evidencia de entrega
+        uses: actions/upload-artifact@v7
+        with:
+          name: registro-entrega-${{ github.run_number }}
+          path: salida/
