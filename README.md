@@ -1,76 +1,87 @@
-# Comercial Andina — Portal de pedidos con modo de mantenimiento y comprobación de entrega
+# Comercial Andina — Portal de pedidos en contenedores (Tarea 3)
 
-**Objetivo:** detectar automáticamente problemas en la aplicación e impedir la entrega de versiones que no estén disponibles.
+**Objetivo:** publicar la aplicación como imagen de contenedor, reutilizar la misma imagen con configuraciones distintas por entorno (dev/test) y recuperar una versión anterior sin reconstruir.
 
-## Ejecuciones del pipeline (evidencia)
+## Imágenes publicadas en GHCR (digests)
 
-| Escenario | Commit | Resultado esperado | Ejecución |
-|---|---|---|---|
-| Mantenimiento activado (`MAINTENANCE_MODE: 'true'`) | [`ffc6f1e`](https://github.com/Dasanchez1992/Sanchez_Danilo_Tarea2/commit/ffc6f1e5f86b43a570cd2c32ed1c35b3edec0622) | Pruebas unitarias ✅, comprobación de entrega ❌ | [Ejecución #50497688344 (roja)](https://github.com/Dasanchez1992/Sanchez_Danilo_Tarea2/actions/runs/50497688344) |
-| Mantenimiento desactivado (`MAINTENANCE_MODE: 'false'`) | [`ab84c86`](https://github.com/Dasanchez1992/Sanchez_Danilo_Tarea2/commit/ab84c86afb3e9cec5892daa9b7565d80b5a837e4) | Pipeline completo ✅ | [Ejecución #50497832764 (verde)](https://github.com/Dasanchez1992/Sanchez_Danilo_Tarea2/actions/runs/50497832764) |
+| Versión | Límite predeterminado | Imagen (por digest) | Commit | Ejecución de publicación |
+|---|---|---|---|---|
+| 1.0 | 10 | `ghcr.io/dasanchez1992/sanchez_danilo_tarea3@sha256:03c45eeaec04692403d7807b0f099349ddf36ee79c95149dad4084281e49d1e0` | [`63b1a1d`](https://github.com/Dasanchez1992/Sanchez_Danilo_Tarea3/commit/63b1a1df9bef6853c73b904aed3e02012bd5ded4) | [Run 50505397805](https://github.com/Dasanchez1992/Sanchez_Danilo_Tarea3/actions/runs/50505397805) |
+| 2.0 | 20 | `ghcr.io/dasanchez1992/sanchez_danilo_tarea3@sha256:2b7e45ba50fd43258bb2310ccba812f410526ede42626917f7a092287af3b181` | [`905fb58`](https://github.com/Dasanchez1992/Sanchez_Danilo_Tarea3/commit/905fb58d071fad8f222698f57281243886a26312) | [Run 50505586227](https://github.com/Dasanchez1992/Sanchez_Danilo_Tarea3/actions/runs/50505586227) |
 
-En la ejecución fallida, el job *Ejecutar artefacto y comprobar /salud* termina con:
-`Entrega bloqueada: /salud respondió HTTP 503 con estado 'mantenimiento' (se esperaba HTTP 200 y 'activo'). Revise MAINTENANCE_MODE=true.`
-mientras el job de pruebas (9 pruebas) termina en verde.
+Etiquetas: `1.0-63b1a1df9bef-50505397805-1` y `2.0-905fb58d071f-50505586227-1`. Ambas referencias están también en [`despliegue/imagenes.env`](despliegue/imagenes.env).
 
-El repositorio queda con el modo de mantenimiento **desactivado** (`MAINTENANCE_MODE: 'false'`).
+## Ejecución de dev y test y recuperación de versión
 
-## ¿Por qué las pruebas unitarias pasan mientras la comprobación de entrega falla?
+Dos contenedores simultáneos desde las imágenes de GHCR (por digest): **dev** en el puerto `8081` y **test** en el `8082`. Resultados de `GET /pedidos/limite`:
 
-Las pruebas unitarias verifican que el **código** se comporte correctamente: cada prueba fija por sí misma el valor de `MAINTENANCE_MODE` (con `mock.patch.dict`) y comprueba que la aplicación responda `200 activo` cuando el mantenimiento está desactivado y `503 mantenimiento` cuando está activado. Ambos comportamientos son correctos, así que las pruebas pasan sin importar la configuración del pipeline.
+| Escenario | Entorno | Imagen | Respuesta HTTP | Resultado |
+|---|---|---|---|---|
+| Inicial | dev (`:8081`, `LIMITE_PEDIDOS=5`) | v2.0 `sha256:2b7e45ba…` | 200 `{"version": "2.0", "entorno": "dev", "limite_pedidos": 5, "origen": "configurado"}` | ✅ |
+| Inicial | test (`:8082`, sin variable) | v2.0 `sha256:2b7e45ba…` | 200 `{"version": "2.0", "entorno": "test", "limite_pedidos": 20, "origen": "predeterminado"}` | ✅ |
+| Recuperación | dev (`:8081`, `LIMITE_PEDIDOS=5`) | v2.0 `sha256:2b7e45ba…` (mismo contenedor, sin cambios) | 200 `{"version": "2.0", "entorno": "dev", "limite_pedidos": 5, "origen": "configurado"}` | ✅ |
+| Recuperación | test (`:8082`, sin variable) | v1.0 `sha256:03c45eea…` | 200 `{"version": "1.0", "entorno": "test", "limite_pedidos": 10, "origen": "predeterminado"}` | ✅ |
 
-La comprobación de entrega, en cambio, verifica el **estado real de la aplicación desplegable**: recupera el artefacto ya probado, lo ejecuta con la configuración real del entorno y consulta `/salud`. Con `MAINTENANCE_MODE=true` la aplicación responde correctamente `503 mantenimiento`, pero eso significa que **no está disponible**, por lo que la entrega se bloquea. Es decir: el código funciona bien (pruebas verdes), pero la versión configurada no cumple el requisito de disponibilidad para ser entregada (comprobación roja). Una prueba unitaria valida la lógica de forma aislada; una comprobación posterior a la ejecución valida la combinación de artefacto + configuración.
+- **Ejecución en GitHub Actions:** [Run 50505801946 — Ejecutar entornos dev/test y recuperar versión](https://github.com/Dasanchez1992/Sanchez_Danilo_Tarea3/actions/runs/50505801946). El workflow comprueba que el contenedor de dev conserva el mismo ID y la misma hora de inicio antes y después de la recuperación.
+- **Ejecución local (Docker Desktop):** mismos resultados. El contenedor de dev (`1a27e5b81617`) siguió en ejecución, y solo se reemplazó el de test (`f0496d8bd630` → `27b47dd8b3bd`).
+
+La recuperación **no reconstruye ninguna imagen**: solo se elimina el contenedor de test y se ejecuta de nuevo desde la imagen v1.0 ya publicada (`docker rm -f portal-test` + `docker run ... @sha256:03c45eea…`). Dev no se toca.
+
+### Reproducirlo con Docker Desktop
+
+```bash
+V1=ghcr.io/dasanchez1992/sanchez_danilo_tarea3@sha256:03c45eeaec04692403d7807b0f099349ddf36ee79c95149dad4084281e49d1e0
+V2=ghcr.io/dasanchez1992/sanchez_danilo_tarea3@sha256:2b7e45ba50fd43258bb2310ccba812f410526ede42626917f7a092287af3b181
+
+# Inicial: misma imagen v2.0, dos configuraciones
+docker run -d --name portal-dev  -p 8081:8080 -e APP_ENV=dev -e LIMITE_PEDIDOS=5 "$V2"
+docker run -d --name portal-test -p 8082:8080 -e APP_ENV=test "$V2"
+curl http://localhost:8081/pedidos/limite   # 2.0 -> 5 configurado
+curl http://localhost:8082/pedidos/limite   # 2.0 -> 20 predeterminado
+
+# Recuperación: solo test vuelve a v1.0
+docker rm -f portal-test
+docker run -d --name portal-test -p 8082:8080 -e APP_ENV=test "$V1"
+curl http://localhost:8081/pedidos/limite   # 2.0 -> 5 configurado (sin cambios)
+curl http://localhost:8082/pedidos/limite   # 1.0 -> 10 predeterminado
+```
 
 ## Requerimiento implementado
 
-`app/main.py` lee la variable de entorno `MAINTENANCE_MODE` en cada consulta a `/salud`:
+`GET /pedidos/limite` (en [`app/main.py`](app/main.py)) devuelve el límite de pedidos:
 
-| Configuración | HTTP | Estado |
-|---|---|---|
-| `false` o variable no definida | 200 | `activo` |
-| `true` | 503 | `mantenimiento` |
+| Versión | Sin `LIMITE_PEDIDOS` | Con `LIMITE_PEDIDOS=N` | Valor inválido (`abc`, `0`) |
+|---|---|---|---|
+| 1.0 | 10 (`predeterminado`) | N (`configurado`) | HTTP 500 con mensaje de error |
+| 2.0 | 20 (`predeterminado`) | N (`configurado`) | HTTP 500 con mensaje de error |
 
-## Pruebas automatizadas (`tests/test_main.py`)
+Se conservan las funcionalidades anteriores: `/salud` responde `200 activo` y `MAINTENANCE_MODE` sigue **desactivado** (`'false'` en el workflow). Si se activa, responde `503 mantenimiento`, como en la Tarea 2.
 
-- 4 pruebas originales de `estado_por_tiempo` (se conservan).
-- 3 pruebas de la función `estado_salud()`: variable no definida, `false` y `true`.
-- 2 pruebas HTTP reales contra `/salud` levantando el servidor en un hilo: 200/activo y 503/mantenimiento.
+## Pruebas
 
-Ejecución local desde la raíz del repositorio (Python 3.12+, sin dependencias):
+`python -m unittest discover -s tests -v` ejecuta **17 pruebas**:
+- las 4 originales y las 5 de modo de mantenimiento (Tarea 2);
+- 4 pruebas de la lógica del límite: el predeterminado corresponde a la versión, la variable tiene prioridad y se rechazan valores inválidos;
+- 4 pruebas HTTP: `/pedidos/limite` predeterminado, configurado e inválido, y una ruta inexistente que responde 404.
 
-```bash
-python -m unittest discover -s tests -v
-```
+## Pipeline
 
-Resultado esperado: `Ran 9 tests ... OK`.
-
-Prueba manual opcional:
-
-```bash
-MAINTENANCE_MODE=true python -m app.main   # http://localhost:8080/salud -> 503 mantenimiento
-python -m app.main                         # http://localhost:8080/salud -> 200 activo
-```
-
-## Pipeline (`.github/workflows/ci.yml`)
+**[`.github/workflows/ci.yml`](.github/workflows/ci.yml)** — se ejecuta con cada push a `main` que cambia el código:
 
 ```
-push / pull_request / workflow_dispatch
-        │
-        ▼
-┌─────────────────────────────┐   artefacto    ┌──────────────────────────────┐        ┌─────────────────────────┐
-│ verificar                   │ aplicacion-    │ verificar_entrega            │        │ preparar_entrega        │
-│ - az bicep build            │ comprobada ──► │ - descarga el MISMO artefacto│ ─────► │ (solo manual desde main)│
-│ - unittest (9 pruebas)      │                │ - ejecuta python -m app.main │        │ - reutiliza el artefacto│
-│ - sube aplicacion-comprobada│                │ - exige HTTP 200 + "activo"  │        │ - registra la entrega   │
-└─────────────────────────────┘                └──────────────────────────────┘        └─────────────────────────┘
+validar_iac (Bicep) ─┐
+                     ├─► comprobar_imagen ───────────────────► publicar_imagen (GHCR)
+probar_app (17) ─────┘   - docker build                     - carga la MISMA imagen (verifica SHA256 e Image ID)
+                         - contenedor sin variable:         - docker push con etiqueta versión-commit-run
+                           /salud 200 activo,               - obtiene y registra el digest
+                           /pedidos/limite = predeterminado
+                         - contenedor LIMITE_PEDIDOS=5:
+                           /pedidos/limite = 5
+                         - docker save -> artefacto
 ```
 
-- `MAINTENANCE_MODE` se define en el bloque `env:` global del workflow, por lo que aplica a todos los jobs.
-- `verificar_entrega` **no hace checkout**: solo usa el artefacto generado por `verificar` (no se vuelve a empaquetar).
-- Si `/salud` no devuelve `200` y `activo`, el job falla con `::error title=Entrega bloqueada::` y `preparar_entrega` no se ejecuta (`needs`).
-- No despliega en Azure; `workflow_dispatch` es un inicio manual y no sustituye una aprobación humana.
+La imagen publicada es exactamente la que superó las comprobaciones: se exporta con `docker save` y se vuelve a cargar en el job de publicación. Antes de publicarla se verifican su suma SHA256 y su Image ID; no se reconstruye. Los cambios en `README.md` y `despliegue/` no generan imágenes nuevas (`paths-ignore`).
 
-## Cómo reproducir los dos escenarios
+**[`.github/workflows/entornos.yml`](.github/workflows/entornos.yml)** — se ejecuta al cambiar `despliegue/`, o manualmente. Descarga las imágenes por digest, ejecuta dev y test al mismo tiempo, verifica el escenario inicial, recupera solo test a v1.0 y verifica de nuevo con HTTP.
 
-1. En `.github/workflows/ci.yml` cambia `MAINTENANCE_MODE: 'false'` por `'true'`, haz commit y push → el job `verificar` termina en verde y `verificar_entrega` en rojo (HTTP 503, estado `mantenimiento`).
-2. Vuelve a `'false'`, haz commit y push → todo el pipeline en verde.
+No despliega en Azure.
