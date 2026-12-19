@@ -1,0 +1,122 @@
+name: Ejecutar entornos dev/test y recuperar versión
+
+# Usa solo imágenes ya publicadas en GHCR, referenciadas por digest (no construye nada).
+'on':
+  push:
+    branches: [main]
+    paths:
+      - 'despliegue/**'
+      - '.github/workflows/entornos.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  entornos:
+    name: Dev y test simultáneos + recuperación de test
+    runs-on: ubuntu-latest
+    env:
+      PUERTO_DEV: '8081'
+      PUERTO_TEST: '8082'
+    steps:
+      - name: Descargar configuración de despliegue
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: despliegue
+
+      - name: Cargar referencias de imágenes
+        shell: bash
+        run: |
+          set -a; source despliegue/imagenes.env; set +a
+          for ref in "$IMAGEN_V1" "$IMAGEN_V2"; do
+            [[ "$ref" =~ ^ghcr\.io/.+@sha256:[a-f0-9]{64}$ ]] || { echo "Referencia sin digest: $ref"; exit 1; }
+          done
+          echo "IMAGEN_V1=$IMAGEN_V1" >> "$GITHUB_ENV"
+          echo "IMAGEN_V2=$IMAGEN_V2" >> "$GITHUB_ENV"
+          echo "LIMITE_DEV=$LIMITE_DEV" >> "$GITHUB_ENV"
+
+      - name: Autenticarse en GHCR
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Descargar imágenes publicadas por digest
+        shell: bash
+        run: |
+          docker pull "$IMAGEN_V1"
+          docker pull "$IMAGEN_V2"
+
+      - name: Preparar función de comprobación
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/comprobar.sh" <<'EOF'
+          # uso: comprobar.sh <escenario> <entorno> <puerto> <version> <limite> <origen>
+          set -euo pipefail
+          esc=$1; ent=$2; puerto=$3; ver=$4; lim=$5; ori=$6
+          for i in {1..15}; do curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$puerto/salud" && break; sleep 1; done
+          codigo=$(curl -sS --max-time 5 -o "$RUNNER_TEMP/r.json" -w '%{http_code}' "http://127.0.0.1:$puerto/pedidos/limite")
+          echo "[$esc] $ent :$puerto GET /pedidos/limite -> HTTP $codigo $(cat "$RUNNER_TEMP/r.json")"
+          test "$codigo" = "200"
+          jq -e --arg v "$ver" --argjson l "$lim" --arg o "$ori" --arg e "$ent" \
+            '.version == $v and .limite_pedidos == $l and .origen == $o and .entorno == $e' "$RUNNER_TEMP/r.json" > /dev/null
+          imagen=$(docker inspect "portal-$ent" --format '{{.Config.Image}}')
+          printf '| %s | %s | %s | %s | %s | %s | `%s` |\n' "$esc" "$ent" "$puerto" "$ver" "$lim" "$ori" "${imagen##*@}" >> "$RUNNER_TEMP/tabla.md"
+          EOF
+          chmod +x "$RUNNER_TEMP/comprobar.sh"
+          printf '| Escenario | Entorno | Puerto | Versión | Límite | Origen | Digest |\n|---|---|---|---|---|---|---|\n' > "$RUNNER_TEMP/tabla.md"
+
+      - name: "Escenario inicial: dev v2.0 (5 configurados) y test v2.0 (20 predeterminados)"
+        shell: bash
+        run: |
+          docker run -d --name portal-dev  -p 127.0.0.1:$PUERTO_DEV:8080 \
+            -e APP_ENV=dev -e LIMITE_PEDIDOS="$LIMITE_DEV" "$IMAGEN_V2"
+          docker run -d --name portal-test -p 127.0.0.1:$PUERTO_TEST:8080 \
+            -e APP_ENV=test "$IMAGEN_V2"
+          docker ps --format 'table {{.Names}}\t{{.Ports}}\t{{.Image}}'
+
+          "$RUNNER_TEMP/comprobar.sh" Inicial dev  "$PUERTO_DEV"  2.0 "$LIMITE_DEV" configurado
+          "$RUNNER_TEMP/comprobar.sh" Inicial test "$PUERTO_TEST" 2.0 20 predeterminado
+
+          docker inspect portal-dev --format '{{.Id}} {{.State.StartedAt}}' > "$RUNNER_TEMP/dev-antes.txt"
+
+      - name: "Recuperación: solo test vuelve a v1.0 (sin reconstruir ni tocar dev)"
+        shell: bash
+        run: |
+          docker rm -f portal-test
+          docker run -d --name portal-test -p 127.0.0.1:$PUERTO_TEST:8080 \
+            -e APP_ENV=test "$IMAGEN_V1"
+          docker ps --format 'table {{.Names}}\t{{.Ports}}\t{{.Image}}'
+
+          "$RUNNER_TEMP/comprobar.sh" Recuperación dev  "$PUERTO_DEV"  2.0 "$LIMITE_DEV" configurado
+          "$RUNNER_TEMP/comprobar.sh" Recuperación test "$PUERTO_TEST" 1.0 10 predeterminado
+
+          docker inspect portal-dev --format '{{.Id}} {{.State.StartedAt}}' > "$RUNNER_TEMP/dev-despues.txt"
+          if ! diff "$RUNNER_TEMP/dev-antes.txt" "$RUNNER_TEMP/dev-despues.txt"; then
+            echo "::error::El contenedor de dev cambió durante la recuperación"; exit 1
+          fi
+          echo "Dev no fue modificado: mismo contenedor $(cut -c1-12 "$RUNNER_TEMP/dev-antes.txt")"
+
+      - name: Resumen de resultados
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### Resultados de /pedidos/limite"
+            cat "$RUNNER_TEMP/tabla.md"
+            echo
+            echo "- v1.0: \`$IMAGEN_V1\`"
+            echo "- v2.0: \`$IMAGEN_V2\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$RUNNER_TEMP/tabla.md"
+
+      - name: Mostrar logs y limpiar contenedores
+        if: always()
+        shell: bash
+        run: |
+          docker logs portal-dev 2>&1 || true
+          docker logs portal-test 2>&1 || true
+          docker rm -f portal-dev portal-test || true
