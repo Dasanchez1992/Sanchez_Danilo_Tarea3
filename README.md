@@ -6,8 +6,12 @@
 
 | Escenario | Commit | Resultado esperado | Ejecución |
 |---|---|---|---|
-| Mantenimiento activado (`MAINTENANCE_MODE: 'true'`) | `<sha-commit-true>` | Pruebas unitarias ✅, comprobación de entrega ❌ | `<URL de la ejecución fallida>` |
-| Mantenimiento desactivado (`MAINTENANCE_MODE: 'false'`) | `<sha-commit-false>` | Pipeline completo ✅ | `<URL de la ejecución satisfactoria>` |
+| Mantenimiento activado (`MAINTENANCE_MODE: 'true'`) | [`56341a5`](https://github.com/Dasanchez1992/Sanchez_Danilo_Tarea2/commit/56341a583db99affa272969df4a1f2607ee4ea56) | Pruebas unitarias ✅, comprobación de entrega ❌ | [Ejecución #50496936508 (roja)](https://github.com/Dasanchez1992/Sanchez_Danilo_Tarea2/actions/runs/50496936508) |
+| Mantenimiento desactivado (`MAINTENANCE_MODE: 'false'`) | [`71bb7b1`](https://github.com/Dasanchez1992/Sanchez_Danilo_Tarea2/commit/71bb7b1de36cf8b1645f4950e7f21906ba75be52) | Pipeline completo ✅ | [Ejecución #50497066052 (verde)](https://github.com/Dasanchez1992/Sanchez_Danilo_Tarea2/actions/runs/50497066052) |
+
+En la ejecución fallida, el job *Ejecutar artefacto y comprobar /salud* termina con:
+`Entrega bloqueada: /salud respondió HTTP 503 con estado 'mantenimiento' (se esperaba HTTP 200 y 'activo'). Revise MAINTENANCE_MODE=true.`
+mientras el job de pruebas (9 pruebas) termina en verde.
 
 El repositorio queda con el modo de mantenimiento **desactivado** (`MAINTENANCE_MODE: 'false'`).
 
