@@ -14,7 +14,7 @@ permissions:
 # 'true'  -> /salud responde 503 "mantenimiento" y la comprobación de entrega falla.
 # 'false' -> /salud responde 200 "activo" y el pipeline termina en verde.
 env:
-  MAINTENANCE_MODE: 'false'
+  MAINTENANCE_MODE: 'true'
 
 jobs:
   verificar:
