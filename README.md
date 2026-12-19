@@ -6,8 +6,8 @@
 
 | Escenario | Commit | Resultado esperado | Ejecución |
 |---|---|---|---|
-| Mantenimiento activado (`MAINTENANCE_MODE: 'true'`) | [`56341a5`](https://github.com/Dasanchez1992/Sanchez_Danilo_Tarea2/commit/56341a583db99affa272969df4a1f2607ee4ea56) | Pruebas unitarias ✅, comprobación de entrega ❌ | [Ejecución #50496936508 (roja)](https://github.com/Dasanchez1992/Sanchez_Danilo_Tarea2/actions/runs/50496936508) |
-| Mantenimiento desactivado (`MAINTENANCE_MODE: 'false'`) | [`71bb7b1`](https://github.com/Dasanchez1992/Sanchez_Danilo_Tarea2/commit/71bb7b1de36cf8b1645f4950e7f21906ba75be52) | Pipeline completo ✅ | [Ejecución #50497066052 (verde)](https://github.com/Dasanchez1992/Sanchez_Danilo_Tarea2/actions/runs/50497066052) |
+| Mantenimiento activado (`MAINTENANCE_MODE: 'true'`) | [`ffc6f1e`](https://github.com/Dasanchez1992/Sanchez_Danilo_Tarea2/commit/ffc6f1e5f86b43a570cd2c32ed1c35b3edec0622) | Pruebas unitarias ✅, comprobación de entrega ❌ | [Ejecución #50497688344 (roja)](https://github.com/Dasanchez1992/Sanchez_Danilo_Tarea2/actions/runs/50497688344) |
+| Mantenimiento desactivado (`MAINTENANCE_MODE: 'false'`) | [`ab84c86`](https://github.com/Dasanchez1992/Sanchez_Danilo_Tarea2/commit/ab84c86afb3e9cec5892daa9b7565d80b5a837e4) | Pipeline completo ✅ | [Ejecución #50497832764 (verde)](https://github.com/Dasanchez1992/Sanchez_Danilo_Tarea2/actions/runs/50497832764) |
 
 En la ejecución fallida, el job *Ejecutar artefacto y comprobar /salud* termina con:
 `Entrega bloqueada: /salud respondió HTTP 503 con estado 'mantenimiento' (se esperaba HTTP 200 y 'activo'). Revise MAINTENANCE_MODE=true.`
